@@ -1,0 +1,51 @@
+networks:
+  media-server:
+    driver: bridge
+
+services:
+  telegram-bot:
+    build:
+      context: .
+      dockerfile: ./services/telegram-bot/Dockerfile
+    container_name: media-telegram-bot
+    environment:
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
+      - TELEGRAM_USER_ID=${TELEGRAM_USER_ID}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - HOT_STORAGE_SERIES=${HOT_STORAGE_SERIES}
+      - HOT_STORAGE_MOVIES=${HOT_STORAGE_MOVIES}
+      - HOT_STORAGE_OTHER=${HOT_STORAGE_OTHER}
+      - WARM_STORAGE_SERIES=${WARM_STORAGE_SERIES}
+      - WARM_STORAGE_MOVIES=${WARM_STORAGE_MOVIES}
+      - COLD_STORAGE_SERIES=${COLD_STORAGE_SERIES}
+      - COLD_STORAGE_MOVIES=${COLD_STORAGE_MOVIES}
+    networks:
+      - media-server
+    depends_on:
+      - torrent-manager
+    restart: unless-stopped
+
+  torrent-manager:
+    build:
+      context: .
+      dockerfile: ./services/torrent-manager/Dockerfile
+    container_name: media-torrent-manager
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - TRANSMISSION_HOST=${TRANSMISSION_HOST}
+      - TRANSMISSION_PORT=${TRANSMISSION_PORT}
+      - TRANSMISSION_USERNAME=${TRANSMISSION_USERNAME}
+      - TRANSMISSION_PASSWORD=${TRANSMISSION_PASSWORD}
+      - HOT_STORAGE_SERIES=${HOT_STORAGE_SERIES}
+      - HOT_STORAGE_MOVIES=${HOT_STORAGE_MOVIES}
+      - HOT_STORAGE_OTHER=${HOT_STORAGE_OTHER}
+      - WARM_STORAGE_SERIES=${WARM_STORAGE_SERIES}
+      - WARM_STORAGE_MOVIES=${WARM_STORAGE_MOVIES}
+      - COLD_STORAGE_SERIES=${COLD_STORAGE_SERIES}
+      - COLD_STORAGE_MOVIES=${COLD_STORAGE_MOVIES}
+    ports:
+      - "8001:8000"
+    networks:
+      - media-server
+    restart: unless-stopped
+
