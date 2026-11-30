@@ -21,11 +21,13 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
             torrent(.58, name='Вторая раздача'),
             torrent(1, name='Сидирование', status=6),
             torrent(0, name='Следующий', status=3, rate_download=0, eta=-1),
+            torrent(.1, name='Без данных', rate_download=0, eta=-1),
         ])
         self.assertTrue(active)
-        self.assertIn('Архив &lt;2026&gt;\n<code>████████▌░ 85%</code>\n4,2 МБ/с · ~1 мин 2 с', text)
+        self.assertIn('⬇️ Архив &lt;2026&gt;\n<code>████████▌░ 85%</code>\n4,2 МБ/с · ~1 мин 2 с', text)
         self.assertIn('<code>█████▊░░░░ 58%</code>', text)
-        self.assertIn('Следующий\n<code>░░░░░░░░░░ 0%</code>\nВ очереди', text)
+        self.assertIn('⏳ Следующий\n<code>░░░░░░░░░░ 0%</code>\nВ очереди', text)
+        self.assertIn('⏳ Без данных\n<code>█░░░░░░░░░ 10%</code>\nОжидает данных', text)
         self.assertNotIn('Сидирование', text)
 
     def test_shows_bytes_for_known_selection_after_metadata(self):
@@ -33,7 +35,7 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
         unknown = torrent(0, metadata_percent_complete=0, size_when_done=0, left_until_done=0)
         text, _ = render_progress([known, unknown])
         self.assertIn('38%</code> · 3,2 из 8,4 ГБ', text)
-        self.assertIn('0%</code>\nПолучает метаданные', text)
+        self.assertIn('🧲 Архив &lt;2026&gt;\n<code>░░░░░░░░░░ 0%</code>\nПолучает метаданные', text)
 
     async def test_updates_same_message_and_finishes_without_active_downloads(self):
         edits = asyncio.Queue()

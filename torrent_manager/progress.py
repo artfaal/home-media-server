@@ -71,16 +71,17 @@ def render_progress(torrents):
         bar = progress_bar(torrent['percent_done'])
         rate = torrent['rate_download']
         if torrent['status'] == 3:
-            detail = 'В очереди'
+            icon, detail = '⏳', 'В очереди'
         elif torrent['metadata_percent_complete'] < 1:
-            detail = 'Получает метаданные'
+            icon, detail = '🧲', 'Получает метаданные'
         elif rate <= 0:
-            detail = 'Ожидает данных'
+            icon, detail = '⏳', 'Ожидает данных'
         else:
+            icon = '⬇️'
             detail = speed_label(rate)
             if torrent['eta'] >= 0:
                 detail += ' · ~' + eta_label(torrent['eta'])
-        parts.append(f'{name}\n<code>{bar}</code>{transfer_size(torrent)}\n{detail}')
+        parts.append(f'{icon} {name}\n<code>{bar}</code>{transfer_size(torrent)}\n{detail}')
     remaining = len(active) - MAX_VISIBLE
     if remaining > 0:
         parts.append(f'Ещё активных загрузок: {remaining} · /queue')
