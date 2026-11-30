@@ -43,6 +43,18 @@ def eta_label(seconds):
     return f'{seconds} с'
 
 
+def transfer_size(torrent):
+    total, left = torrent.get('size_when_done'), torrent.get('left_until_done')
+    if torrent['metadata_percent_complete'] != 1 or type(total) is not int or type(left) is not int:
+        return ''
+    if not 0 <= left <= total or total == 0:
+        return ''
+    for divisor, unit in ((10**9, 'ГБ'), (10**6, 'МБ'), (10**3, 'КБ'), (1, 'Б')):
+        if total >= divisor:
+            complete = (total - left) / divisor
+            return f' · {complete:.1f} из {total / divisor:.1f} {unit}'.replace('.', ',')
+
+
 def render_progress(torrents):
     active = sorted(
         (torrent for torrent in torrents if torrent['status'] in DOWNLOAD_STATUSES),
@@ -68,7 +80,7 @@ def render_progress(torrents):
             detail = speed_label(rate)
             if torrent['eta'] >= 0:
                 detail += ' · ~' + eta_label(torrent['eta'])
-        parts.append(f'{name}\n<code>{bar}</code>\n{detail}')
+        parts.append(f'{name}\n<code>{bar}</code>{transfer_size(torrent)}\n{detail}')
     remaining = len(active) - MAX_VISIBLE
     if remaining > 0:
         parts.append(f'Ещё активных загрузок: {remaining} · /queue')

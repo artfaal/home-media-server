@@ -28,6 +28,13 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Следующий\n<code>░░░░░░░░░░ 0%</code>\nВ очереди', text)
         self.assertNotIn('Сидирование', text)
 
+    def test_shows_bytes_for_known_selection_after_metadata(self):
+        known = torrent(.38, size_when_done=8_400_000_000, left_until_done=5_200_000_000)
+        unknown = torrent(0, metadata_percent_complete=0, size_when_done=0, left_until_done=0)
+        text, _ = render_progress([known, unknown])
+        self.assertIn('38%</code> · 3,2 из 8,4 ГБ', text)
+        self.assertIn('0%</code>\nПолучает метаданные', text)
+
     async def test_updates_same_message_and_finishes_without_active_downloads(self):
         edits = asyncio.Queue()
 

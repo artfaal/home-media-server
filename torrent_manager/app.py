@@ -29,6 +29,7 @@ STATUS = (
 TORRENT_LIMIT = 20 * 1024 * 1024
 PAGE_SIZE = 8
 QUEUE_CONTEXT = r'[0-9]{1,8}(?::d)?'
+MAGNET_LINK = re.compile(r'(?<!\w)magnet:\?(?:(?![,;]magnet:\?)[^\s<>"\x60\u200b])+', re.IGNORECASE)
 START = BotCommand(command='start', description='Открыть главное меню')
 QUEUE = BotCommand(command='queue', description='Показать очередь раздач')
 PROGRESS = BotCommand(command='progress', description='Показать прогресс загрузок')
@@ -54,8 +55,8 @@ def card_link(torrent):
     return ('Открыть раздачу', f't:{torrent["hash_string"]}:0')
 
 
-async def edit_message(message, text, buttons):
-    if message.text != text or message.reply_markup != buttons:
+async def edit_message(message, text, buttons, *, force=False):
+    if force or message.text != text or message.reply_markup != buttons:
         try:
             await message.edit_text(text, reply_markup=buttons)
         except TelegramBadRequest as exc:
@@ -249,7 +250,7 @@ class Manager:
                 await bot.send_message(
                     self.config.owner_id,
                     f'{prefix}\n{torrent_name(torrent)}\nПапка: {torrent["download_dir"]}',
-                    reply_markup=keyboard([card_link(torrent)]) if event == 'done' else None,
+                    reply_markup=keyboard([card_link(torrent)]),
                 )
                 self.state.delivered(request_id, event)
 
@@ -297,8 +298,14 @@ def create_dispatcher(manager):
     async def queue(context):
         page_text, _, filter_key = context.partition(':')
         suffix = ':d' if filter_key else ''
+        try:
+            entries = await manager.rpc.torrents()
+        except (RpcRejected, RpcUnavailable):
+            return 'Очередь Transmission сейчас недоступна.', keyboard(
+                [('Проверить снова', f'q:{context}')],
+            )
         torrents = sorted(
-            (torrent for torrent in await manager.rpc.torrents()
+            (torrent for torrent in entries
              if not filter_key or torrent['status'] in DOWNLOAD_STATUSES),
             key=lambda item: (item['added_date'], item['id']),
             reverse=True,
@@ -336,12 +343,8 @@ def create_dispatcher(manager):
 
     @dispatcher.message(Command(QUEUE.command))
     async def show_queue(message):
-        try:
-            text, buttons = await queue('0')
-        except (RpcRejected, RpcUnavailable):
-            await message.answer('Очередь Transmission сейчас недоступна.')
-        else:
-            await message.answer(text, reply_markup=buttons)
+        text, buttons = await queue('0')
+        await message.answer(text, reply_markup=buttons)
 
     @dispatcher.message(Command(PROGRESS.command))
     async def show_progress(message, bot):
@@ -372,24 +375,46 @@ def create_dispatcher(manager):
         title = f'{name}\nКуда сохранить раздачу?' if name else 'Куда сохранить раздачу?'
         await message.reply(title, reply_markup=manager.folder_buttons(request_id))
 
+    async def offer_magnet(message):
+        text = (message.text or message.caption or '').strip()
+        links = []
+        for match in MAGNET_LINK.finditer(text):
+            token = match.group()
+            if token != text:
+                token = token.rstrip('.,;!?…')
+                wrapper = text[match.start() - 1:match.start()] if match.start() else ''
+                closing = {'(': ')', '[': ']', '{': '}', '«': '»', '“': '”', '‘': '’'}.get(wrapper)
+                if closing and token.endswith(closing):
+                    token = token[:-1]
+            link = 'magnet:' + token[len('magnet:'):]
+            if link not in links:
+                links.append(link)
+        if not links:
+            return False
+        if len(links) > 1:
+            await message.answer('Нашёл несколько magnet-ссылок. Пришлите нужную отдельно.')
+        else:
+            link = links[0]
+            name = parse_qs(link.partition('?')[2]).get('dn', [''])[0]
+            await offer(message, 'magnet', link, name)
+        return True
+
     @dispatcher.message(F.document)
     async def document(message):
         file = message.document
         if not (file.file_name or '').lower().endswith('.torrent'):
-            await message.answer('Пришлите файл с расширением .torrent.')
+            if not await offer_magnet(message):
+                await message.answer('Пришлите файл с расширением .torrent или magnet-ссылку.')
             return
         if file.file_size is not None and file.file_size > TORRENT_LIMIT:
-            await message.answer('Telegram позволяет боту скачать файл размером до 20 МБ.')
+            if not await offer_magnet(message):
+                await message.answer('Файл больше 20 МБ. Пришлите magnet-ссылку.')
             return
         await offer(message, 'file', file.file_id, file.file_name[:-len('.torrent')])
 
-    @dispatcher.message(F.text)
+    @dispatcher.message(F.text | F.caption)
     async def magnet(message):
-        text = message.text.strip()
-        if re.fullmatch(r'magnet:\?\S+', text):
-            name = parse_qs(text.partition('?')[2]).get('dn', [''])[0]
-            await offer(message, 'magnet', text, name)
-        else:
+        if not await offer_magnet(message):
             await message.answer('Пришлите .torrent или magnet-ссылку. Очередь открывается через /queue.')
 
     @dispatcher.callback_query(F.data.regexp(
@@ -399,16 +424,23 @@ def create_dispatcher(manager):
         await callback.answer()
         action, _, add_context = callback.data.partition(':')
         request_id, _, destination = add_context.partition(':')
+        request = manager.state.request(request_id)
+        target = None
+        if request is not None and request['torrent_hash'] is None:
+            if action == 'add' and request['destination'] is None:
+                target = destination
+            elif action == 'retry':
+                target = request['destination']
+        if target in manager.destinations:
+            folder, _ = manager.destinations[target]
+            with suppress(*TELEGRAM_FAILURES):
+                await asyncio.wait_for(edit_message(callback.message, f'Добавляю в {folder}…', None), 3)
         text, buttons = await manager.add(request_id, destination or None, bot, retry=action == 'retry')
-        await edit_message(callback.message, text, buttons)
+        await edit_message(callback.message, text, buttons, force=target in manager.destinations)
 
     @dispatcher.callback_query(F.data.regexp(rf'q:{QUEUE_CONTEXT}$'))
     async def queue_page(callback):
-        try:
-            text, buttons = await queue(callback.data.removeprefix('q:'))
-        except (RpcRejected, RpcUnavailable):
-            await callback.answer('Очередь Transmission сейчас недоступна.', show_alert=True)
-            return
+        text, buttons = await queue(callback.data.removeprefix('q:'))
         await progress.stop(callback.message.message_id)
         await edit_message(callback.message, text, buttons)
         await callback.answer()
