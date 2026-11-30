@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
+from aiogram.methods import EditMessageText
 from aiogram.types import Update
 
 from torrent_manager.app import create_dispatcher
@@ -80,3 +81,39 @@ class OwnerAccessTest(unittest.IsolatedAsyncioTestCase):
         await feed(message=message(OWNER, 'private', OWNER, '/queue'))
         manager.rpc.torrents.assert_awaited_once_with()
         self.assertEqual([method.text for method in session.sent], ['Очередь пуста.'])
+
+
+class QueueOrderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_latest_added_torrents_come_first_across_pages(self):
+        torrents = [
+            {'id': ident, 'added_date': date, 'hash_string': f'{ident:040x}', 'name': f'Раздача {ident}'}
+            for ident, date in enumerate((1, 2, 3, 4, 5, 6, 0, 10, 10), start=1)
+        ]
+        manager = SimpleNamespace(
+            config=SimpleNamespace(owner_id=OWNER),
+            rpc=SimpleNamespace(torrents=AsyncMock(return_value=torrents)),
+        )
+        session = RecordingSession()
+        bot = Bot('123456:token-used-only-by-recording-session', session=session)
+        self.addAsyncCleanup(bot.session.close)
+        dispatcher = create_dispatcher(manager)
+        await dispatcher.feed_update(bot, Update.model_validate({
+            'update_id': 1, 'message': message(OWNER, 'private', OWNER, '/queue'),
+        }))
+        first_page, = session.sent
+        rows = first_page.reply_markup.inline_keyboard
+        self.assertEqual([row[0].text for row in rows[:-1]], [
+            'Раздача 9', 'Раздача 8', 'Раздача 6', 'Раздача 5',
+            'Раздача 4', 'Раздача 3', 'Раздача 2', 'Раздача 1',
+        ])
+        next_page = next(button for button in rows[-1] if button.text == '→')
+        await dispatcher.feed_update(bot, Update.model_validate({
+            'update_id': 2,
+            'callback_query': {
+                'id': 'next-page', 'from': user(OWNER), 'chat_instance': 'test',
+                'message': message(OWNER, 'private', bot.id, first_page.text),
+                'data': next_page.callback_data,
+            },
+        }))
+        second_page, = (method for method in session.sent if isinstance(method, EditMessageText))
+        self.assertEqual([row[0].text for row in second_page.reply_markup.inline_keyboard[:-1]], ['Раздача 7'])

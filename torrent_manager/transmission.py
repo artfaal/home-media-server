@@ -7,7 +7,7 @@ import aiohttp
 
 FIELDS = (
     'hash_string', 'name', 'download_dir', 'status', 'labels', 'error', 'error_string',
-    'metadata_percent_complete', 'percent_done', 'left_until_done',
+    'metadata_percent_complete', 'percent_done', 'left_until_done', 'added_date', 'id',
 )
 SESSION_HEADER = 'X-Transmission-Session-Id'
 

@@ -225,7 +225,11 @@ def create_dispatcher(manager):
     dispatcher.callback_query.filter(is_owner)
 
     async def queue(page):
-        torrents = sorted(await manager.rpc.torrents(), key=lambda item: item['name'].casefold())
+        torrents = sorted(
+            await manager.rpc.torrents(),
+            key=lambda item: (item['added_date'], item['id']),
+            reverse=True,
+        )
         if not torrents:
             return 'Очередь пуста.', keyboard([('Обновить', 'q:0')])
         pages = (len(torrents) + PAGE_SIZE - 1) // PAGE_SIZE
