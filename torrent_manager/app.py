@@ -2,16 +2,18 @@ import asyncio
 import base64
 import logging
 import re
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from aiogram import Dispatcher, F
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from .progress import ProgressPanel, TELEGRAM_FAILURES
+from .progress import DOWNLOAD_STATUSES, ProgressPanel, TELEGRAM_FAILURES
 from .state import LABEL_PREFIX
 from .storage import VolumeUnavailable, checked_directory, volume_for
 from .transmission import RpcRejected, RpcUnavailable
@@ -19,12 +21,14 @@ from .transmission import RpcRejected, RpcUnavailable
 
 LOG = logging.getLogger(__name__)
 UNCERTAIN = 'Transmission не подтвердил действие. Повторите попытку.'
+ADD_UNKNOWN = 'Пока неизвестно, добавилась ли раздача в Transmission.'
 STATUS = (
     'На паузе', 'В очереди на проверку', 'Проверяется', 'В очереди на загрузку',
     'Загружается', 'В очереди на раздачу', 'Раздаётся',
 )
 TORRENT_LIMIT = 20 * 1024 * 1024
 PAGE_SIZE = 8
+QUEUE_CONTEXT = r'[0-9]{1,8}(?::d)?'
 START = BotCommand(command='start', description='Открыть главное меню')
 QUEUE = BotCommand(command='queue', description='Показать очередь раздач')
 PROGRESS = BotCommand(command='progress', description='Показать прогресс загрузок')
@@ -44,6 +48,19 @@ def status(torrent):
 
 def torrent_name(torrent):
     return torrent['name'][:300]
+
+
+def card_link(torrent):
+    return ('Открыть раздачу', f't:{torrent["hash_string"]}:0')
+
+
+async def edit_message(message, text, buttons):
+    if message.text != text or message.reply_markup != buttons:
+        try:
+            await message.edit_text(text, reply_markup=buttons)
+        except TelegramBadRequest as exc:
+            if 'message is not modified' not in exc.message.lower():
+                raise
 
 
 def download_complete(torrent):
@@ -83,69 +100,109 @@ class Manager:
                     await checked.enter_async_context(checked_directory(volume, path))
             yield
 
-    async def add(self, request_id, destination, bot):
+    def folder_buttons(self, request_id):
+        folders = [(name, f'add:{request_id}:{key}') for key, (name, _) in self.destinations.items()]
+        return keyboard(folders[:2], folders[2:])
+
+    def add_problem(self, request_id, text):
+        request = self.state.request(request_id)
+        destination = request['destination']
+        if destination is None:
+            return text, self.folder_buttons(request_id)
+        check = [('Проверить добавление', f'check:{request_id}')]
+        if request['torrent_hash'] is not None:
+            return text, keyboard(check)
+        name, _ = self.destinations[destination]
+        return f'{text}\nПапка первой попытки: {name}', keyboard(
+            check, [('Повторить добавление', f'retry:{request_id}')],
+        )
+
+    async def add(self, request_id, destination, bot, *, retry=False):
         async with self.mutations:
             request = self.state.request(request_id)
             if request is None:
-                return 'Заявка не найдена. Пришлите файл или magnet-ссылку ещё раз.'
-            if request['torrent_hash'] is not None:
-                torrent = await self.rpc.torrent(request['torrent_hash'])
-                if torrent is None:
-                    return 'Раздачи уже нет в очереди. Пришлите файл или ссылку ещё раз.'
-                return self.add_result(torrent, added=False)
+                return 'Заявка не найдена. Пришлите файл или magnet-ссылку ещё раз.', None
+            try:
+                return await self.resolve_add(request, destination, bot, retry=retry)
+            except VolumeUnavailable as exc:
+                advice = 'Выберите другую папку.' if request['destination'] is None else ADD_UNKNOWN
+                text = f'Том или папка недоступны.\n{exc}\n{advice}'
+            except TELEGRAM_FAILURES:
+                text = 'Telegram не передал файл. Повторите попытку.'
+            except (RpcRejected, RpcUnavailable):
+                request = self.state.request(request_id)
+                if request['torrent_hash'] is not None:
+                    text = 'Не удалось прочитать раздачу в Transmission.'
+                elif request['destination'] is not None:
+                    text = ADD_UNKNOWN
+                else:
+                    text = 'Transmission сейчас недоступен. Добавление ещё не отправлено.'
+            return self.add_problem(request_id, text)
 
-            label = LABEL_PREFIX + request_id
-            if request['destination'] is not None:
-                match = next((torrent for torrent in await self.rpc.torrents() if label in torrent['labels']), None)
-                if match is not None:
-                    self.state.confirm(request_id, match['hash_string'], added=True)
-                    return self.add_result(match, added=True)
-                if request['destination'] != destination:
-                    name = self.destinations[request['destination']][0]
-                    return f'Первую попытку Transmission не подтвердил. Для повтора нажмите «{name}».'
-
-            _, directory = self.destinations[destination]
-            if request['kind'] == 'file':
-                try:
-                    downloaded = await bot.download(request['source'], destination=BytesIO(), timeout=20)
-                except TELEGRAM_FAILURES:
-                    return 'Telegram не передал файл. Повторите попытку.'
-                source = {'metainfo': base64.b64encode(downloaded.getvalue()).decode('ascii')}
-            else:
-                source = {'filename': request['source']}
-
-            async with self.checked_write(directory, unfinished=True):
-                self.state.submitted(request_id, destination)
-                try:
-                    result = await self.rpc.call('torrent_add', **source, download_dir=directory, labels=[label])
-                except RpcRejected:
-                    return 'Transmission отклонил раздачу. Проверьте файл или ссылку.'
-
-            added = 'torrent_added' in result
-            entry = result.get('torrent_added') if added else result.get('torrent_duplicate')
-            if not isinstance(entry, dict) or not entry.get('hash_string'):
-                raise RpcUnavailable
-            torrent_hash = entry['hash_string']
-            if added:
-                self.state.confirm(request_id, torrent_hash, added=True)
-            torrent = await self.rpc.torrent(torrent_hash)
+    async def resolve_add(self, request, destination, bot, *, retry):
+        request_id = request['id']
+        if request['torrent_hash'] is not None:
+            torrent = await self.rpc.torrent(request['torrent_hash'])
             if torrent is None:
-                raise RpcUnavailable
-            if not added:
-                added = label in torrent['labels']
-                self.state.confirm(request_id, torrent_hash, added=added)
-            return self.add_result(torrent, added)
+                return 'Раздачи уже нет в очереди. Пришлите файл или ссылку ещё раз.', None
+            return self.add_result(torrent, added=request['added'])
 
-    @staticmethod
-    def add_result(torrent, added):
+        label = LABEL_PREFIX + request_id
+        if request['destination'] is not None:
+            match = next((torrent for torrent in await self.rpc.torrents() if label in torrent['labels']), None)
+            if match is not None:
+                self.state.confirm(request_id, match['hash_string'], added=True)
+                return self.add_result(match, added=True)
+            if not retry:
+                return self.add_problem(request_id, ADD_UNKNOWN)
+            destination = request['destination']
+        if destination is None:
+            return self.add_problem(request_id, 'Добавление ещё не отправлено. Выберите папку.')
+
+        _, directory = self.destinations[destination]
+        if request['kind'] == 'file':
+            downloaded = await bot.download(request['source'], destination=BytesIO(), timeout=20)
+            source = {'metainfo': base64.b64encode(downloaded.getvalue()).decode('ascii')}
+        else:
+            source = {'filename': request['source']}
+
+        async with self.checked_write(directory, unfinished=True):
+            self.state.submitted(request_id, destination)
+            try:
+                result = await self.rpc.call('torrent_add', **source, download_dir=directory, labels=[label])
+            except RpcRejected:
+                return self.add_problem(request_id, 'Transmission отклонил раздачу. Проверьте файл или ссылку.')
+
+        added = 'torrent_added' in result
+        entry = result.get('torrent_added') if added else result.get('torrent_duplicate')
+        if not isinstance(entry, dict) or not entry.get('hash_string'):
+            raise RpcUnavailable
+        torrent_hash = entry['hash_string']
+        if added:
+            self.state.confirm(request_id, torrent_hash, added=True)
+        torrent = await self.rpc.torrent(torrent_hash)
+        if torrent is None:
+            raise RpcUnavailable
+        if not added:
+            added = label in torrent['labels']
+            self.state.confirm(request_id, torrent_hash, added=added)
+        return self.add_result(torrent, added)
+
+    def add_result(self, torrent, added):
         prefix = 'Добавлено' if added else 'Уже в очереди'
-        return f'{prefix}\n{torrent_name(torrent)}\nПапка: {torrent["download_dir"]}'
+        directory = torrent['download_dir']
+        folder = next((name for name, path in self.destinations.values() if Path(path) == Path(directory)), None)
+        name = torrent_name(torrent)
+        summary = f'{prefix} · {folder}\n{name}' if folder else f'{prefix}\n{name}\nПапка: {directory}'
+        return summary, keyboard(
+            [card_link(torrent), ('Прогресс', 'progress:open')],
+        )
 
     async def change(self, torrent_hash, start):
         async with self.mutations:
             torrent = await self.rpc.torrent(torrent_hash)
             if torrent is None:
-                return 'Раздачи уже нет в очереди.'
+                return None
             if start != (torrent['status'] != 0):
                 if start:
                     async with self.checked_write(torrent['download_dir'], unfinished=not download_complete(torrent)):
@@ -163,7 +220,7 @@ class Manager:
                         break
                 else:
                     raise RpcUnavailable
-            return f'{status(torrent)}\n{torrent_name(torrent)}\nПапка: {torrent["download_dir"]}'
+            return torrent
 
     async def notifications(self, bot):
         tracking = self.state.tracking()
@@ -192,6 +249,7 @@ class Manager:
                 await bot.send_message(
                     self.config.owner_id,
                     f'{prefix}\n{torrent_name(torrent)}\nПапка: {torrent["download_dir"]}',
+                    reply_markup=keyboard([card_link(torrent)]) if event == 'done' else None,
                 )
                 self.state.delivered(request_id, event)
 
@@ -236,28 +294,38 @@ def create_dispatcher(manager):
     dispatcher.message.filter(is_owner)
     dispatcher.callback_query.filter(is_owner)
 
-    async def queue(page):
+    async def queue(context):
+        page_text, _, filter_key = context.partition(':')
+        suffix = ':d' if filter_key else ''
         torrents = sorted(
-            await manager.rpc.torrents(),
+            (torrent for torrent in await manager.rpc.torrents()
+             if not filter_key or torrent['status'] in DOWNLOAD_STATUSES),
             key=lambda item: (item['added_date'], item['id']),
             reverse=True,
         )
-        if not torrents:
-            return 'Очередь пуста.', keyboard([('Прогресс', 'progress:open'), ('Обновить', 'q:0')])
-        pages = (len(torrents) + PAGE_SIZE - 1) // PAGE_SIZE
-        page = min(page, pages - 1)
+        pages = max(1, (len(torrents) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(int(page_text), pages - 1)
+        context = f'{page}{suffix}'
         rows = []
         for torrent in torrents[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
-            rows.append([(torrent_name(torrent)[:38], f't:{torrent["hash_string"]}:{page}')])
+            title = torrent_name(torrent)[:38]
+            if torrent['status'] in DOWNLOAD_STATUSES:
+                title += f' · {torrent["percent_done"]:.0%}'
+            rows.append([(title, f't:{torrent["hash_string"]}:{context}')])
 
         nav = []
         if page > 0:
-            nav.append(('←', f'q:{page - 1}'))
-        nav.append(('Обновить', f'q:{page}'))
+            nav.append(('←', f'q:{page - 1}{suffix}'))
+        nav.append(('Обновить', f'q:{context}'))
         if page + 1 < pages:
-            nav.append(('→', f'q:{page + 1}'))
-        rows.extend([nav, [('Прогресс', 'progress:open')]])
-        return f'Очередь: {len(torrents)} · {page + 1}/{pages}', keyboard(*rows)
+            nav.append(('→', f'q:{page + 1}{suffix}'))
+        rows.extend([[('Все', 'q:0'), ('Загрузки', 'q:0:d')], nav, [('Прогресс', f'progress:open:{context}')]])
+        if not torrents:
+            title = 'Сейчас нет активных загрузок.' if filter_key else 'Очередь пуста.'
+        else:
+            name = 'Загрузки' if filter_key else 'Очередь'
+            title = f'{name}: {len(torrents)} · {page + 1}/{pages}'
+        return title, keyboard(*rows)
 
     @dispatcher.message(Command(START.command))
     async def start(message):
@@ -269,7 +337,7 @@ def create_dispatcher(manager):
     @dispatcher.message(Command(QUEUE.command))
     async def show_queue(message):
         try:
-            text, buttons = await queue(0)
+            text, buttons = await queue('0')
         except (RpcRejected, RpcUnavailable):
             await message.answer('Очередь Transmission сейчас недоступна.')
         else:
@@ -279,20 +347,30 @@ def create_dispatcher(manager):
     async def show_progress(message, bot):
         await progress.open(bot, message.chat.id)
 
-    @dispatcher.callback_query(F.data == 'progress:open')
-    async def open_progress(callback, bot):
+    @dispatcher.callback_query(F.data.regexp(rf'progress:(?:open|stop|refresh)(?::{QUEUE_CONTEXT})?$'))
+    async def progress_action(callback, bot):
+        action, _, context = callback.data.removeprefix('progress:').partition(':')
+        if action == 'stop':
+            stopped = await progress.stop(callback.message.message_id, mark_stopped=True)
+            await callback.answer('Обновления остановлены' if stopped else 'Панель уже не обновляется')
+            markup = callback.message.reply_markup
+            if not stopped and markup is not None and any(
+                button.callback_data == callback.data for row in markup.inline_keyboard for button in row
+            ):
+                with suppress(*TELEGRAM_FAILURES):
+                    await progress.refresh(callback.message, context or '0')
+            return
         await callback.answer()
-        await progress.open(bot, callback.message.chat.id)
+        if action == 'open':
+            await progress.open(bot, callback.message.chat.id, context or '0')
+        else:
+            await progress.refresh(callback.message, context or '0')
 
-    @dispatcher.callback_query(F.data == 'progress:stop')
-    async def stop_progress(callback):
-        stopped = await progress.stop(callback.message.message_id)
-        await callback.answer('Обновления остановлены' if stopped else 'Панель уже не обновляется')
-
-    async def offer(message, kind, source):
+    async def offer(message, kind, source, name):
         request_id = manager.state.draft(message.message_id, kind, source)
-        rows = [[(name, f'add:{request_id}:{key}')] for key, (name, _) in manager.destinations.items()]
-        await message.reply('Куда сохранить раздачу?', reply_markup=keyboard(*rows))
+        name = ' '.join(name.split())[:300]
+        title = f'{name}\nКуда сохранить раздачу?' if name else 'Куда сохранить раздачу?'
+        await message.reply(title, reply_markup=manager.folder_buttons(request_id))
 
     @dispatcher.message(F.document)
     async def document(message):
@@ -303,51 +381,39 @@ def create_dispatcher(manager):
         if file.file_size is not None and file.file_size > TORRENT_LIMIT:
             await message.answer('Telegram позволяет боту скачать файл размером до 20 МБ.')
             return
-        await offer(message, 'file', file.file_id)
+        await offer(message, 'file', file.file_id, file.file_name[:-len('.torrent')])
 
     @dispatcher.message(F.text)
     async def magnet(message):
         text = message.text.strip()
         if re.fullmatch(r'magnet:\?\S+', text):
-            await offer(message, 'magnet', text)
+            name = parse_qs(text.partition('?')[2]).get('dn', [''])[0]
+            await offer(message, 'magnet', text, name)
         else:
             await message.answer('Пришлите .torrent или magnet-ссылку. Очередь открывается через /queue.')
 
-    @dispatcher.callback_query(F.data.regexp(r'add:[a-f0-9]{32}:(?:stuff|cold)-(?:movies|series)$'))
+    @dispatcher.callback_query(F.data.regexp(
+        r'(?:add:[a-f0-9]{32}:(?:stuff|cold)-(?:movies|series)|(?:check|retry):[a-f0-9]{32})$',
+    ))
     async def add(callback, bot):
         await callback.answer()
-        _, request_id, destination = callback.data.split(':')
-        try:
-            text = await manager.add(request_id, destination, bot)
-        except VolumeUnavailable as exc:
-            text = f'Том или папка недоступны.\n{exc}'
-        except (RpcRejected, RpcUnavailable):
-            text = UNCERTAIN
-        await callback.message.answer(text)
+        action, _, add_context = callback.data.partition(':')
+        request_id, _, destination = add_context.partition(':')
+        text, buttons = await manager.add(request_id, destination or None, bot, retry=action == 'retry')
+        await edit_message(callback.message, text, buttons)
 
-    @dispatcher.callback_query(F.data.regexp(r'q:[0-9]{1,8}$'))
+    @dispatcher.callback_query(F.data.regexp(rf'q:{QUEUE_CONTEXT}$'))
     async def queue_page(callback):
         try:
-            text, buttons = await queue(int(callback.data.split(':')[1]))
+            text, buttons = await queue(callback.data.removeprefix('q:'))
         except (RpcRejected, RpcUnavailable):
             await callback.answer('Очередь Transmission сейчас недоступна.', show_alert=True)
             return
-        if callback.message.text != text or callback.message.reply_markup != buttons:
-            await callback.message.edit_text(text, reply_markup=buttons)
+        await progress.stop(callback.message.message_id)
+        await edit_message(callback.message, text, buttons)
         await callback.answer()
 
-    @dispatcher.callback_query(F.data.regexp(r't:[a-f0-9]{40}:[0-9]{1,8}$'))
-    async def card(callback):
-        _, torrent_hash, page = callback.data.split(':')
-        try:
-            torrent = await manager.rpc.torrent(torrent_hash)
-        except (RpcRejected, RpcUnavailable):
-            await callback.answer('Transmission сейчас недоступен.', show_alert=True)
-            return
-        if torrent is None:
-            await callback.answer('Раздачи уже нет в очереди.', show_alert=True)
-            return
-
+    async def show_card(callback, torrent, context):
         text = (
             f'{torrent_name(torrent)}\n{status(torrent)} · {torrent["percent_done"]:.0%}\n'
             f'Папка: {torrent["download_dir"]}'
@@ -355,24 +421,30 @@ def create_dispatcher(manager):
         if torrent['error']:
             detail = torrent['error_string'] or f'код {torrent["error"]}'
             text += f'\nОшибка: {detail[:500]}'
-        action = ('Пауза', f'pause:{torrent_hash}') if torrent['status'] != 0 else (
-            'Продолжить', f'resume:{torrent_hash}'
-        )
-        await callback.message.edit_text(text, reply_markup=keyboard([action], [('К очереди', f'q:{page}')]))
-        await callback.answer()
+        torrent_hash = torrent['hash_string']
+        action = ('Пауза', f'pause:{torrent_hash}:{context}') if torrent['status'] != 0 else (
+            'Продолжить', f'resume:{torrent_hash}:{context}')
+        await edit_message(callback.message, text, keyboard([action], [('К очереди', f'q:{context}')]))
 
-    @dispatcher.callback_query(F.data.regexp(r'(?:pause|resume):[a-f0-9]{40}$'))
-    async def change(callback):
-        await callback.answer()
-        action, torrent_hash = callback.data.split(':')
+    @dispatcher.callback_query(F.data.regexp(rf'(?:t|pause|resume):[a-f0-9]{{40}}(?::{QUEUE_CONTEXT})?$'))
+    async def card(callback):
+        action, _, torrent_context = callback.data.partition(':')
+        torrent_hash, _, context = torrent_context.partition(':')
         try:
-            text = await manager.change(torrent_hash, start=(action == 'resume'))
+            if action == 't':
+                torrent = await manager.rpc.torrent(torrent_hash)
+            else:
+                torrent = await manager.change(torrent_hash, start=(action == 'resume'))
         except VolumeUnavailable as exc:
             text = f'Том или папка недоступны.\n{exc}'
         except (RpcRejected, RpcUnavailable):
-            text = UNCERTAIN
-        await callback.message.answer(
-            text, reply_markup=keyboard([('Открыть раздачу', f't:{torrent_hash}:0')]),
-        )
+            text = 'Transmission сейчас недоступен.' if action == 't' else UNCERTAIN
+        else:
+            if torrent is not None:
+                await show_card(callback, torrent, context or '0')
+                await callback.answer()
+                return
+            text = 'Раздачи уже нет в очереди.'
+        await callback.answer(text[:200], show_alert=True)
 
     return dispatcher

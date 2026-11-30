@@ -49,5 +49,10 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(buttons)
 
             rpc.torrents.return_value = []
-            self.assertEqual(await asyncio.wait_for(edits.get(), 1), ('Сейчас нет активных загрузок.', None))
+            content, buttons = await asyncio.wait_for(edits.get(), 1)
+            self.assertIn('Сейчас нет активных загрузок.', content)
+            self.assertEqual(
+                {button.text for row in buttons.inline_keyboard for button in row},
+                {'К очереди', 'Обновить'},
+            )
             bot.send_message.assert_awaited_once()

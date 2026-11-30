@@ -7,7 +7,8 @@ from aiogram.client.session.base import BaseSession
 from aiogram.methods import EditMessageText
 from aiogram.types import Update
 
-from torrent_manager.app import create_dispatcher
+from torrent_manager.app import Manager, create_dispatcher
+from torrent_manager.state import LABEL_PREFIX, State
 
 
 OWNER = 1234
@@ -86,7 +87,8 @@ class OwnerAccessTest(unittest.IsolatedAsyncioTestCase):
 class QueueOrderTest(unittest.IsolatedAsyncioTestCase):
     async def test_latest_added_torrents_come_first_across_pages(self):
         torrents = [
-            {'id': ident, 'added_date': date, 'hash_string': f'{ident:040x}', 'name': f'Раздача {ident}'}
+            {'id': ident, 'added_date': date, 'hash_string': f'{ident:040x}', 'name': f'Раздача {ident}',
+             'status': 6, 'percent_done': 1}
             for ident, date in enumerate((1, 2, 3, 4, 5, 6, 0, 10, 10), start=1)
         ]
         manager = SimpleNamespace(
@@ -119,3 +121,32 @@ class QueueOrderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([
             row[0].text for row in second_page.reply_markup.inline_keyboard if row[0].text.startswith('Раздача ')
         ], ['Раздача 7'])
+
+
+class PendingAddTest(unittest.IsolatedAsyncioTestCase):
+    async def test_check_only_reads_after_the_add_response_is_lost(self):
+        state = State(':memory:')
+        self.addCleanup(state.close)
+        request = state.draft(1, 'magnet', 'magnet:?xt=fixture')
+        state.submitted(request, 'stuff-movies')
+        rpc = SimpleNamespace(torrents=AsyncMock(return_value=[]), call=AsyncMock())
+        config = SimpleNamespace(volumes={
+            'stuff': SimpleNamespace(movies='/stuff/movies', series='/stuff/series'),
+            'cold': SimpleNamespace(movies='/cold/movies', series='/cold/series'),
+        })
+        manager = Manager(config, rpc, state)
+
+        pending, buttons = await manager.add(request, None, bot=None)
+        self.assertIn('неизвестно', pending)
+        self.assertIn('Повторить добавление', {b.text for row in buttons.inline_keyboard for b in row})
+        self.assertIsNone(state.request(request)['torrent_hash'])
+
+        rpc.torrents.return_value = [{
+            'labels': [LABEL_PREFIX + request], 'hash_string': 'a' * 40, 'name': 'Раздача',
+            'download_dir': '/stuff/movies',
+        }]
+        confirmed, buttons = await manager.add(request, None, bot=None)
+        self.assertIn('Добавлено · Фильмы · Stuff', confirmed)
+        self.assertIn('Открыть раздачу', {b.text for row in buttons.inline_keyboard for b in row})
+        self.assertEqual(state.request(request)['torrent_hash'], 'a' * 40)
+        rpc.call.assert_not_awaited()

@@ -11,10 +11,9 @@ from .transmission import RpcRejected, RpcUnavailable
 
 
 UPDATE_INTERVAL = 10
+EDIT_TIMEOUT = 8
 MAX_VISIBLE = 16
-STOP_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[[
-    InlineKeyboardButton(text='Остановить обновления', callback_data='progress:stop'),
-]])
+DOWNLOAD_STATUSES = (3, 4)
 TELEGRAM_FAILURES = (TelegramAPIError, ClientDecodeError, ClientError, TimeoutError)
 
 
@@ -46,7 +45,7 @@ def eta_label(seconds):
 
 def render_progress(torrents):
     active = sorted(
-        (torrent for torrent in torrents if torrent['status'] in (3, 4)),
+        (torrent for torrent in torrents if torrent['status'] in DOWNLOAD_STATUSES),
         key=lambda torrent: (torrent['added_date'], torrent['id']),
         reverse=True,
     )
@@ -76,34 +75,57 @@ def render_progress(torrents):
     return '\n\n'.join(parts), True
 
 
+def panel_view(text, active, context):
+    if active:
+        action = InlineKeyboardButton(text='Остановить обновления', callback_data=f'progress:stop:{context}')
+    else:
+        text += '\n\nАвтообновление выключено.'
+        action = InlineKeyboardButton(text='Обновить', callback_data=f'progress:refresh:{context}')
+    buttons = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='К очереди', callback_data=f'q:{context}'), action,
+    ]])
+    return text, buttons
+
+
 class ProgressPanel:
     def __init__(self, rpc):
         self.rpc = rpc
-        self.message = None
+        self.current = None
         self.task = None
+        self.editing = asyncio.Lock()
 
     async def snapshot(self):
         try:
             torrents = await self.rpc.torrents()
         except (RpcRejected, RpcUnavailable):
-            return 'Transmission временно недоступен. Попробую обновить позже.', True
+            return 'Transmission временно недоступен.', True
         return render_progress(torrents)
 
-    async def open(self, bot, chat_id):
-        previous = self.message
+    async def open(self, bot, chat_id, context='0'):
         await self.close()
-        if previous is not None:
-            with suppress(*TELEGRAM_FAILURES):
-                await previous.edit_reply_markup(reply_markup=None)
         text, active = await self.snapshot()
-        message = await bot.send_message(
-            chat_id, text, parse_mode='HTML', reply_markup=STOP_KEYBOARD if active else None,
-        )
+        body, buttons = panel_view(text, active, context)
+        message = await bot.send_message(chat_id, body, parse_mode='HTML', reply_markup=buttons)
         if active:
-            self.message = message
-            self.task = asyncio.create_task(self.watch(message, text))
+            self.current = (message, context, text)
+            self.task = asyncio.create_task(self.watch(message, context, text))
 
-    async def watch(self, message, last_text):
+    @staticmethod
+    async def edit(message, text, active, context):
+        body, buttons = panel_view(text, active, context)
+        try:
+            await asyncio.wait_for(
+                message.edit_text(body, parse_mode='HTML', reply_markup=buttons), EDIT_TIMEOUT,
+            )
+        except TelegramBadRequest as exc:
+            if 'message is not modified' not in exc.message.lower():
+                raise
+
+    async def refresh(self, message, context):
+        text, _ = await self.snapshot()
+        await self.edit(message, text, False, context)
+
+    async def watch(self, message, context, last_text):
         delay = UPDATE_INTERVAL
         try:
             while True:
@@ -112,36 +134,42 @@ class ProgressPanel:
                 text, active = await self.snapshot()
                 if text != last_text:
                     try:
-                        await message.edit_text(
-                            text, parse_mode='HTML', reply_markup=STOP_KEYBOARD if active else None,
-                        )
+                        async with self.editing:
+                            await self.edit(message, text, active, context)
+                            self.current = (message, context, text)
                     except TelegramRetryAfter as exc:
                         delay = max(delay, exc.retry_after)
                         continue
-                    except TelegramBadRequest as exc:
-                        if 'message is not modified' not in exc.message.lower():
-                            return
+                    except TelegramBadRequest:
+                        return
                     except TELEGRAM_FAILURES:
                         continue
                     last_text = text
                 if not active:
                     return
         finally:
-            self.message = None
+            self.current = None
+            self.task = None
 
-    async def stop(self, message_id):
-        if self.message is None or self.message.message_id != message_id:
+    async def stop(self, message_id, *, mark_stopped=False):
+        if self.current is None or self.current[0].message_id != message_id:
             return False
-        message = self.message
-        await self.close()
-        with suppress(*TELEGRAM_FAILURES):
-            await message.edit_reply_markup(reply_markup=None)
-        return True
+        # Wait for an in-flight Telegram edit before cancelling the watcher.
+        async with self.editing:
+            if self.current is None or self.current[0].message_id != message_id:
+                return False
+            message, context, text = self.current
+            task = self.task
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            self.current = None
+            self.task = None
+            if mark_stopped:
+                with suppress(*TELEGRAM_FAILURES):
+                    await self.edit(message, text, False, context)
+            return True
 
     async def close(self):
-        if self.task is not None:
-            self.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.task
-            self.task = None
-        self.message = None
+        if self.current is not None:
+            await self.stop(self.current[0].message_id, mark_stopped=True)
