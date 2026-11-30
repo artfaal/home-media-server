@@ -382,9 +382,9 @@ def create_dispatcher(manager):
             token = match.group()
             if token != text:
                 token = token.rstrip('.,;!?…')
-                wrapper = text[match.start() - 1:match.start()] if match.start() else ''
-                closing = {'(': ')', '[': ']', '{': '}', '«': '»', '“': '”', '‘': '’'}.get(wrapper)
-                if closing and token.endswith(closing):
+                closing = token[-1:]
+                opening = {')': '(', ']': '[', '}': '{', '»': '«', '”': '“', '’': '‘'}.get(closing)
+                if opening and token.count(closing) > token.count(opening):
                     token = token[:-1]
             link = 'magnet:' + token[len('magnet:'):]
             if link not in links:
