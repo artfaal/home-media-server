@@ -15,6 +15,9 @@ EDIT_TIMEOUT = 8
 MAX_VISIBLE = 16
 DOWNLOAD_STATUSES = (3, 4)
 TELEGRAM_FAILURES = (TelegramAPIError, ClientDecodeError, ClientError, TimeoutError)
+PROGRESS_LABEL = '📊 Прогресс'
+REFRESH_LABEL = '🔄 Обновить'
+BACK_TO_QUEUE_LABEL = '← К очереди'
 
 
 def progress_bar(fraction):
@@ -90,12 +93,12 @@ def render_progress(torrents):
 
 def panel_view(text, active, context):
     if active:
-        action = InlineKeyboardButton(text='Остановить обновления', callback_data=f'progress:stop:{context}')
+        action = InlineKeyboardButton(text='⏹️ Остановить обновления', callback_data=f'progress:stop:{context}')
     else:
         text += '\n\nАвтообновление выключено.'
-        action = InlineKeyboardButton(text='Обновить', callback_data=f'progress:refresh:{context}')
+        action = InlineKeyboardButton(text=REFRESH_LABEL, callback_data=f'progress:refresh:{context}')
     buttons = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text='К очереди', callback_data=f'q:{context}'), action,
+        InlineKeyboardButton(text=BACK_TO_QUEUE_LABEL, callback_data=f'q:{context}'), action,
     ]])
     return text, buttons
 

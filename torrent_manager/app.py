@@ -13,7 +13,9 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from .progress import DOWNLOAD_STATUSES, ProgressPanel, TELEGRAM_FAILURES
+from .progress import (
+    BACK_TO_QUEUE_LABEL, DOWNLOAD_STATUSES, PROGRESS_LABEL, REFRESH_LABEL, TELEGRAM_FAILURES, ProgressPanel,
+)
 from .state import LABEL_PREFIX
 from .storage import VolumeUnavailable, checked_directory, volume_for
 from .transmission import RpcRejected, RpcUnavailable
@@ -196,7 +198,7 @@ class Manager:
         name = torrent_name(torrent)
         summary = f'{prefix} · {folder}\n{name}' if folder else f'{prefix}\n{name}\nПапка: {directory}'
         return summary, keyboard(
-            [card_link(torrent), ('Прогресс', 'progress:open')],
+            [card_link(torrent), (PROGRESS_LABEL, 'progress:open')],
         )
 
     async def change(self, torrent_hash, start):
@@ -323,10 +325,10 @@ def create_dispatcher(manager):
         nav = []
         if page > 0:
             nav.append(('←', f'q:{page - 1}{suffix}'))
-        nav.append(('Обновить', f'q:{context}'))
+        nav.append((REFRESH_LABEL, f'q:{context}'))
         if page + 1 < pages:
             nav.append(('→', f'q:{page + 1}{suffix}'))
-        rows.extend([[('Все', 'q:0'), ('Загрузки', 'q:0:d')], nav, [('Прогресс', f'progress:open:{context}')]])
+        rows.extend([[('Все', 'q:0'), ('Загрузки', 'q:0:d')], nav, [(PROGRESS_LABEL, f'progress:open:{context}')]])
         if not torrents:
             title = 'Сейчас нет активных загрузок.' if filter_key else 'Очередь пуста.'
         else:
@@ -454,9 +456,9 @@ def create_dispatcher(manager):
             detail = torrent['error_string'] or f'код {torrent["error"]}'
             text += f'\nОшибка: {detail[:500]}'
         torrent_hash = torrent['hash_string']
-        action = ('Пауза', f'pause:{torrent_hash}:{context}') if torrent['status'] != 0 else (
-            'Продолжить', f'resume:{torrent_hash}:{context}')
-        await edit_message(callback.message, text, keyboard([action], [('К очереди', f'q:{context}')]))
+        action = ('⏸️ Пауза', f'pause:{torrent_hash}:{context}') if torrent['status'] != 0 else (
+            '▶️ Продолжить', f'resume:{torrent_hash}:{context}')
+        await edit_message(callback.message, text, keyboard([action], [(BACK_TO_QUEUE_LABEL, f'q:{context}')]))
 
     @dispatcher.callback_query(F.data.regexp(rf'(?:t|pause|resume):[a-f0-9]{{40}}(?::{QUEUE_CONTEXT})?$'))
     async def card(callback):
