@@ -9,7 +9,7 @@ from pathlib import Path
 from aiogram import Dispatcher, F
 from aiogram.enums import ChatType
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from .progress import ProgressPanel, TELEGRAM_FAILURES
 from .state import LABEL_PREFIX
@@ -25,6 +25,9 @@ STATUS = (
 )
 TORRENT_LIMIT = 20 * 1024 * 1024
 PAGE_SIZE = 8
+START = BotCommand(command='start', description='Открыть главное меню')
+QUEUE = BotCommand(command='queue', description='Показать очередь раздач')
+PROGRESS = BotCommand(command='progress', description='Показать прогресс загрузок')
 
 
 def keyboard(*rows):
@@ -211,6 +214,15 @@ def create_dispatcher(manager):
     progress = ProgressPanel(manager.rpc)
     dispatcher.shutdown.register(progress.close)
 
+    @dispatcher.startup.register
+    async def register_commands(bot):
+        try:
+            await bot.set_my_commands(
+                [START, QUEUE, PROGRESS], scope=BotCommandScopeChat(chat_id=manager.config.owner_id),
+            )
+        except TELEGRAM_FAILURES:
+            LOG.warning('Не удалось обновить меню команд Telegram')
+
     def is_owner(event):
         message = event if isinstance(event, Message) else event.message
         return (
@@ -247,14 +259,14 @@ def create_dispatcher(manager):
         rows.extend([nav, [('Прогресс', 'progress:open')]])
         return f'Очередь: {len(torrents)} · {page + 1}/{pages}', keyboard(*rows)
 
-    @dispatcher.message(Command('start'))
+    @dispatcher.message(Command(START.command))
     async def start(message):
         await message.answer(
             'Пришлите .torrent или magnet-ссылку и выберите папку.',
             reply_markup=keyboard([('Очередь', 'q:0')]),
         )
 
-    @dispatcher.message(Command('queue'))
+    @dispatcher.message(Command(QUEUE.command))
     async def show_queue(message):
         try:
             text, buttons = await queue(0)
@@ -263,7 +275,7 @@ def create_dispatcher(manager):
         else:
             await message.answer(text, reply_markup=buttons)
 
-    @dispatcher.message(Command('progress'))
+    @dispatcher.message(Command(PROGRESS.command))
     async def show_progress(message, bot):
         await progress.open(bot, message.chat.id)
 
