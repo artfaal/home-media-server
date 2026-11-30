@@ -1,0 +1,53 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from torrent_manager.progress import ProgressPanel, render_progress
+
+
+def torrent(fraction, **fields):
+    return {
+        'id': 1, 'added_date': 100, 'name': 'Архив <2026>', 'status': 4,
+        'percent_done': fraction, 'metadata_percent_complete': 1,
+        'rate_download': 4_200_000, 'eta': 62, **fields,
+    }
+
+
+class ProgressTest(unittest.IsolatedAsyncioTestCase):
+    def test_progress_has_sub_blocks_and_only_shows_active_downloads(self):
+        text, active = render_progress([
+            torrent(.85),
+            torrent(.58, name='Вторая раздача'),
+            torrent(1, name='Сидирование', status=6),
+            torrent(0, name='Следующий', status=3, rate_download=0, eta=-1),
+        ])
+        self.assertTrue(active)
+        self.assertIn('Архив &lt;2026&gt;\n<code>████████▌░ 85%</code>\n4,2 МБ/с · ~1 мин 2 с', text)
+        self.assertIn('<code>█████▊░░░░ 58%</code>', text)
+        self.assertIn('Следующий\n<code>░░░░░░░░░░ 0%</code>\nВ очереди', text)
+        self.assertNotIn('Сидирование', text)
+
+    async def test_updates_same_message_and_finishes_without_active_downloads(self):
+        edits = asyncio.Queue()
+
+        async def edit_text(text, **options):
+            await edits.put((text, options['reply_markup']))
+
+        message = SimpleNamespace(message_id=12, edit_text=edit_text)
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=message))
+        rpc = SimpleNamespace(torrents=AsyncMock(return_value=[torrent(.85)]))
+        panel = ProgressPanel(rpc)
+        self.addAsyncCleanup(panel.close)
+
+        with patch('torrent_manager.progress.UPDATE_INTERVAL', .01):
+            await panel.open(bot, 10)
+            self.assertIn('████████▌░ 85%', bot.send_message.await_args.args[1])
+            rpc.torrents.return_value = [torrent(.9)]
+            content, buttons = await asyncio.wait_for(edits.get(), 1)
+            self.assertIn('█████████░ 90%', content)
+            self.assertIsNotNone(buttons)
+
+            rpc.torrents.return_value = []
+            self.assertEqual(await asyncio.wait_for(edits.get(), 1), ('Сейчас нет активных загрузок.', None))
+            bot.send_message.assert_awaited_once()

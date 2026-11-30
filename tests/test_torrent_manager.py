@@ -102,11 +102,11 @@ class QueueOrderTest(unittest.IsolatedAsyncioTestCase):
         }))
         first_page, = session.sent
         rows = first_page.reply_markup.inline_keyboard
-        self.assertEqual([row[0].text for row in rows[:-1]], [
+        self.assertEqual([row[0].text for row in rows if row[0].text.startswith('Раздача ')], [
             'Раздача 9', 'Раздача 8', 'Раздача 6', 'Раздача 5',
             'Раздача 4', 'Раздача 3', 'Раздача 2', 'Раздача 1',
         ])
-        next_page = next(button for button in rows[-1] if button.text == '→')
+        next_page = next(button for row in rows for button in row if button.text == '→')
         await dispatcher.feed_update(bot, Update.model_validate({
             'update_id': 2,
             'callback_query': {
@@ -116,4 +116,6 @@ class QueueOrderTest(unittest.IsolatedAsyncioTestCase):
             },
         }))
         second_page, = (method for method in session.sent if isinstance(method, EditMessageText))
-        self.assertEqual([row[0].text for row in second_page.reply_markup.inline_keyboard[:-1]], ['Раздача 7'])
+        self.assertEqual([
+            row[0].text for row in second_page.reply_markup.inline_keyboard if row[0].text.startswith('Раздача ')
+        ], ['Раздача 7'])

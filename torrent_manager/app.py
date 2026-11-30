@@ -6,13 +6,12 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 
-from aiohttp import ClientError
 from aiogram import Dispatcher, F
 from aiogram.enums import ChatType
-from aiogram.exceptions import ClientDecodeError, TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from .progress import ProgressPanel, TELEGRAM_FAILURES
 from .state import LABEL_PREFIX
 from .storage import VolumeUnavailable, checked_directory, volume_for
 from .transmission import RpcRejected, RpcUnavailable
@@ -26,7 +25,6 @@ STATUS = (
 )
 TORRENT_LIMIT = 20 * 1024 * 1024
 PAGE_SIZE = 8
-TELEGRAM_FAILURES = (TelegramAPIError, ClientDecodeError, ClientError, TimeoutError)
 
 
 def keyboard(*rows):
@@ -210,6 +208,8 @@ class Manager:
 
 def create_dispatcher(manager):
     dispatcher = Dispatcher(disable_fsm=True)
+    progress = ProgressPanel(manager.rpc)
+    dispatcher.shutdown.register(progress.close)
 
     def is_owner(event):
         message = event if isinstance(event, Message) else event.message
@@ -231,7 +231,7 @@ def create_dispatcher(manager):
             reverse=True,
         )
         if not torrents:
-            return 'Очередь пуста.', keyboard([('Обновить', 'q:0')])
+            return 'Очередь пуста.', keyboard([('Прогресс', 'progress:open'), ('Обновить', 'q:0')])
         pages = (len(torrents) + PAGE_SIZE - 1) // PAGE_SIZE
         page = min(page, pages - 1)
         rows = []
@@ -244,7 +244,8 @@ def create_dispatcher(manager):
         nav.append(('Обновить', f'q:{page}'))
         if page + 1 < pages:
             nav.append(('→', f'q:{page + 1}'))
-        return f'Очередь: {len(torrents)} · {page + 1}/{pages}', keyboard(*rows, nav)
+        rows.extend([nav, [('Прогресс', 'progress:open')]])
+        return f'Очередь: {len(torrents)} · {page + 1}/{pages}', keyboard(*rows)
 
     @dispatcher.message(Command('start'))
     async def start(message):
@@ -261,6 +262,20 @@ def create_dispatcher(manager):
             await message.answer('Очередь Transmission сейчас недоступна.')
         else:
             await message.answer(text, reply_markup=buttons)
+
+    @dispatcher.message(Command('progress'))
+    async def show_progress(message, bot):
+        await progress.open(bot, message.chat.id)
+
+    @dispatcher.callback_query(F.data == 'progress:open')
+    async def open_progress(callback, bot):
+        await callback.answer()
+        await progress.open(bot, callback.message.chat.id)
+
+    @dispatcher.callback_query(F.data == 'progress:stop')
+    async def stop_progress(callback):
+        stopped = await progress.stop(callback.message.message_id)
+        await callback.answer('Обновления остановлены' if stopped else 'Панель уже не обновляется')
 
     async def offer(message, kind, source):
         request_id = manager.state.draft(message.message_id, kind, source)
