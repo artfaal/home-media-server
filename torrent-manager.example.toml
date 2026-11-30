@@ -1,0 +1,21 @@
+telegram_owner_id = 0
+telegram_token = ""
+state_path = "/absolute/path/to/torrent-manager/state.sqlite3"
+poll_interval = 30
+
+[transmission]
+url = "http://127.0.0.1:9091/transmission/rpc"
+# username = ""
+# password = ""
+
+[volumes.stuff]
+mount = "/Volumes/stuff"
+uuid = "00000000-0000-0000-0000-000000000001"
+movies = "/Volumes/stuff/movies"
+series = "/Volumes/stuff/series"
+
+[volumes.cold]
+mount = "/Volumes/COLD"
+uuid = "00000000-0000-0000-0000-000000000002"
+movies = "/Volumes/COLD/movies"
+series = "/Volumes/COLD/series"

@@ -1,0 +1,82 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from aiogram import Bot
+from aiogram.client.session.base import BaseSession
+from aiogram.types import Update
+
+from torrent_manager.app import create_dispatcher
+
+
+OWNER = 1234
+OTHER = 2345
+
+
+class RecordingSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    async def close(self):
+        pass
+
+    async def make_request(self, bot, method, timeout=None):
+        self.sent.append(method)
+        return True
+
+    async def stream_content(self, *args, **kwargs):
+        raise AssertionError('unexpected Telegram file download')
+        yield
+
+
+def user(user_id):
+    return {'id': user_id, 'is_bot': False, 'first_name': 'Test'}
+
+
+def message(chat_id, chat_type, author, text=None):
+    return {
+        'message_id': 10, 'date': 1780000000,
+        'chat': {'id': chat_id, 'type': chat_type}, 'from': user(author), 'text': text,
+    }
+
+
+class OwnerAccessTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_owner_private_chat_can_read_or_act(self):
+        manager = SimpleNamespace(
+            config=SimpleNamespace(owner_id=OWNER),
+            rpc=SimpleNamespace(torrents=AsyncMock(return_value=[])),
+            state=SimpleNamespace(draft=Mock()),
+            add=AsyncMock(),
+            change=AsyncMock(),
+        )
+        session = RecordingSession()
+        bot = Bot('123456:token-used-only-by-recording-session', session=session)
+        dispatcher = create_dispatcher(manager)
+        self.addAsyncCleanup(bot.session.close)
+
+        async def feed(**event):
+            await dispatcher.feed_update(bot, Update.model_validate({'update_id': 1, **event}))
+
+        for chat_id, chat_type, author in (
+            (OTHER, 'private', OTHER),
+            (-123456, 'group', OWNER),
+        ):
+            with self.subTest(chat_type=chat_type):
+                await feed(message=message(chat_id, chat_type, author, '/queue'))
+                await feed(message=message(chat_id, chat_type, author, 'magnet:?xt=example'))
+                for data in ('add:' + 'a' * 32 + ':stuff-movies', 'resume:' + 'a' * 40):
+                    await feed(callback_query={
+                        'id': 'callback', 'from': user(author), 'chat_instance': 'test',
+                        'message': message(chat_id, chat_type, bot.id, 'Бот'), 'data': data,
+                    })
+
+        self.assertEqual(session.sent, [])
+        manager.rpc.torrents.assert_not_awaited()
+        manager.state.draft.assert_not_called()
+        manager.add.assert_not_awaited()
+        manager.change.assert_not_awaited()
+
+        await feed(message=message(OWNER, 'private', OWNER, '/queue'))
+        manager.rpc.torrents.assert_awaited_once_with()
+        self.assertEqual([method.text for method in session.sent], ['Очередь пуста.'])
