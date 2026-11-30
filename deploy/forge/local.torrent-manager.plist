@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PYTHONDONTWRITEBYTECODE</key>
+		<string>1</string>
+		<key>PYTHONUNBUFFERED</key>
+		<string>1</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>local.torrent-manager</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/forge/PROJECTS/home-media-server/.venv/bin/python</string>
+		<string>-m</string>
+		<string>torrent_manager</string>
+		<string>--config</string>
+		<string>/Users/forge/.config/torrent-manager/config.toml</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/forge/.config/torrent-manager/bot.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/forge/.config/torrent-manager/bot.log</string>
+	<key>ThrottleInterval</key>
+	<integer>12</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/forge/PROJECTS/home-media-server</string>
+</dict>
+</plist>
