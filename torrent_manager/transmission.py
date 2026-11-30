@@ -1,4 +1,5 @@
 import asyncio
+import re
 from itertools import count
 from pathlib import Path
 
@@ -10,6 +11,7 @@ FIELDS = (
     'metadata_percent_complete', 'percent_done', 'left_until_done', 'added_date', 'id',
     'rate_download', 'eta', 'size_when_done',
 )
+FILE_FIELDS = ('hash_string', 'name', 'download_dir', 'status', 'metadata_percent_complete', 'added_date', 'id', 'files')
 SESSION_HEADER = 'X-Transmission-Session-Id'
 
 
@@ -66,11 +68,14 @@ class Transmission:
         raise RpcUnavailable
 
     async def torrents(self, torrent_hash=None):
+        return await self._torrent_get(torrent_hash, FIELDS)
+
+    async def _torrent_get(self, torrent_hash, fields):
         params = {'ids': [torrent_hash]} if torrent_hash is not None else {}
-        result = await self.call('torrent_get', fields=FIELDS, **params)
+        result = await self.call('torrent_get', fields=fields, **params)
         torrents = result.get('torrents')
         if not isinstance(torrents, list) or any(
-            not isinstance(torrent, dict) or not all(field in torrent for field in FIELDS)
+            not isinstance(torrent, dict) or not all(field in torrent for field in fields)
             for torrent in torrents
         ):
             raise RpcUnavailable
@@ -79,6 +84,41 @@ class Transmission:
     async def torrent(self, torrent_hash):
         return next((torrent for torrent in await self.torrents(torrent_hash)
                      if torrent['hash_string'] == torrent_hash), None)
+
+    async def file_torrents(self, torrent_hash=None):
+        torrents = await self._torrent_get(torrent_hash, FILE_FIELDS)
+        hashes = set()
+        ids = set()
+        for torrent in torrents:
+            name, directory, key = (torrent[field] for field in ('name', 'download_dir', 'hash_string'))
+            ident, added, status = (torrent[field] for field in ('id', 'added_date', 'status'))
+            files, metadata = torrent['files'], torrent['metadata_percent_complete']
+            if (
+                not all(isinstance(value, str) for value in (name, directory, key))
+                or re.fullmatch('[a-f0-9]{40}', key) is None
+                or (torrent_hash is not None and key != torrent_hash)
+                or any(type(value) is not int or value < 0 for value in (ident, added, status))
+                or status > 6 or key in hashes or ident in ids
+                or not isinstance(files, list) or type(metadata) not in (int, float)
+                or not 0 <= metadata <= 1 or bool(files) != (metadata == 1)
+                or any(
+                    not isinstance(file, dict) or not isinstance(file.get('name'), str)
+                    or type(file.get('bytes_completed')) is not int or file['bytes_completed'] < 0
+                    for file in files
+                )
+            ):
+                raise RpcUnavailable
+            hashes.add(key)
+            ids.add(ident)
+        return torrents
+
+    async def deletion_config(self):
+        settings = await self.call('session_get', fields=['config_dir', 'incomplete_dir_enabled'])
+        directory = settings.get('config_dir')
+        enabled = settings.get('incomplete_dir_enabled')
+        if not isinstance(directory, str) or not Path(directory).is_absolute() or type(enabled) is not bool:
+            raise RpcUnavailable
+        return directory, enabled
 
     async def incomplete_directory(self):
         settings = await self.call('session_get', fields=['incomplete_dir_enabled', 'incomplete_dir'])

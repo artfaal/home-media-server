@@ -68,7 +68,7 @@ async def checked_directory(volume, directory):
         except (OSError, RuntimeError, ValueError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
             raise VolumeUnavailable(str(directory)) from exc
         # Hold the directory open through the RPC write, so normal unmount cannot race it.
-        yield
+        yield os.fstat(descriptor)
     finally:
         if descriptor is not None:
             os.close(descriptor)

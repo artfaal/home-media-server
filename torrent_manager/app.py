@@ -5,6 +5,8 @@ import re
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from io import BytesIO
 from pathlib import Path
+from secrets import token_hex
+from time import monotonic
 from urllib.parse import parse_qs
 
 from aiogram import Dispatcher, F
@@ -13,6 +15,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from .deletion import TorrentIdentity, delete_torrent
 from .progress import (
     BACK_TO_QUEUE_LABEL, DOWNLOAD_STATUSES, PROGRESS_LABEL, REFRESH_LABEL, TELEGRAM_FAILURES, ProgressPanel,
 )
@@ -30,6 +33,8 @@ STATUS = (
 )
 TORRENT_LIMIT = 20 * 1024 * 1024
 PAGE_SIZE = 8
+CONFIRMATION_TTL = 300
+CONFIRMATION_LIMIT = 32
 QUEUE_CONTEXT = r'[0-9]{1,8}(?::d)?'
 MAGNET_LINK = re.compile(r'(?<!\w)magnet:\?(?:(?![,;]magnet:\?)[^\s<>"\x60\u200b])+', re.IGNORECASE)
 START = BotCommand(command='start', description='Открыть главное меню')
@@ -51,6 +56,10 @@ def status(torrent):
 
 def torrent_name(torrent):
     return torrent['name'][:300]
+
+
+def display_line(text, limit):
+    return ''.join(char if char.isprintable() else ' ' for char in text[:limit])
 
 
 def card_link(torrent):
@@ -225,6 +234,10 @@ class Manager:
                     raise RpcUnavailable
             return torrent
 
+    async def delete(self, identity):
+        async with self.mutations:
+            return await delete_torrent(self.rpc, self.config.volumes.values(), identity)
+
     async def notifications(self, bot):
         tracking = self.state.tracking()
         if not tracking:
@@ -273,6 +286,7 @@ class Manager:
 def create_dispatcher(manager):
     dispatcher = Dispatcher(disable_fsm=True)
     progress = ProgressPanel(manager.rpc)
+    confirmations = {}
     dispatcher.shutdown.register(progress.close)
 
     @dispatcher.startup.register
@@ -442,6 +456,7 @@ def create_dispatcher(manager):
 
     @dispatcher.callback_query(F.data.regexp(rf'q:{QUEUE_CONTEXT}$'))
     async def queue_page(callback):
+        confirmations.pop(callback.message.message_id, None)
         text, buttons = await queue(callback.data.removeprefix('q:'))
         await progress.stop(callback.message.message_id)
         await edit_message(callback.message, text, buttons)
@@ -458,10 +473,12 @@ def create_dispatcher(manager):
         torrent_hash = torrent['hash_string']
         action = ('⏸️ Пауза', f'pause:{torrent_hash}:{context}') if torrent['status'] != 0 else (
             '▶️ Продолжить', f'resume:{torrent_hash}:{context}')
-        await edit_message(callback.message, text, keyboard([action], [(BACK_TO_QUEUE_LABEL, f'q:{context}')]))
+        delete = ('🗑️ Удалить', f'delete:{torrent_hash}:{context}')
+        await edit_message(callback.message, text, keyboard([action, delete], [(BACK_TO_QUEUE_LABEL, f'q:{context}')]))
 
     @dispatcher.callback_query(F.data.regexp(rf'(?:t|pause|resume):[a-f0-9]{{40}}(?::{QUEUE_CONTEXT})?$'))
     async def card(callback):
+        confirmations.pop(callback.message.message_id, None)
         action, _, torrent_context = callback.data.partition(':')
         torrent_hash, _, context = torrent_context.partition(':')
         try:
@@ -480,5 +497,69 @@ def create_dispatcher(manager):
                 return
             text = 'Раздачи уже нет в очереди.'
         await callback.answer(text[:200], show_alert=True)
+
+    @dispatcher.callback_query(F.data.regexp(rf'^delete:[a-f0-9]{{40}}:{QUEUE_CONTEXT}\Z'))
+    async def offer_deletion(callback):
+        message = callback.message
+        confirmations.pop(message.message_id, None)
+        torrent_hash, _, context = callback.data.removeprefix('delete:').partition(':')
+        try:
+            entries = await manager.rpc.file_torrents(torrent_hash)
+        except (RpcRejected, RpcUnavailable):
+            await callback.answer('Transmission сейчас недоступен.', show_alert=True)
+            return
+        if not entries:
+            await callback.answer('Раздачи уже нет в очереди.', show_alert=True)
+            return
+
+        identity = TorrentIdentity.from_torrent(entries[0])
+        nonce = token_hex(8)
+        if len(confirmations) >= CONFIRMATION_LIMIT:
+            confirmations.pop(next(iter(confirmations)))
+        confirmations[message.message_id] = (nonce, monotonic() + CONFIRMATION_TTL, identity, context)
+        await edit_message(message, (
+            f'Удалить раздачу «{display_line(identity.name, 300)}»?\n'
+            f'Папка: {display_line(identity.directory, 1200)}\n'
+            'Файлы раздачи будут перемещены в Корзину macOS.'
+        ), keyboard([('Удалить раздачу и файлы', f'trash:{nonce}')], [('Отмена', f'cancel-trash:{nonce}')]))
+        await callback.answer()
+
+    @dispatcher.callback_query(F.data.regexp(r'^(?:trash|cancel-trash):[a-f0-9]{16}\Z'))
+    async def confirm_deletion(callback):
+        message = callback.message
+        action, _, nonce = callback.data.partition(':')
+        pending = confirmations.get(message.message_id)
+        markup = message.reply_markup
+        button_present = markup is not None and any(
+            button.callback_data == callback.data for row in markup.inline_keyboard for button in row
+        )
+        if pending is None or pending[0] != nonce or not button_present:
+            await callback.answer('Подтверждение уже недействительно.', show_alert=True)
+            return
+        _, expires, identity, context = confirmations.pop(message.message_id)
+        if expires <= monotonic():
+            await callback.answer('Подтверждение истекло. Откройте карточку заново.', show_alert=True)
+            await edit_message(message, 'Подтверждение истекло.', keyboard(
+                [('Открыть раздачу', f't:{identity.torrent_hash}:{context}')], [(BACK_TO_QUEUE_LABEL, f'q:{context}')],
+            ))
+            return
+
+        with suppress(*TELEGRAM_FAILURES):
+            await callback.answer()
+        back = [(BACK_TO_QUEUE_LABEL, f'q:{context}')]
+        if action == 'cancel-trash':
+            try:
+                torrent = await manager.rpc.torrent(identity.torrent_hash)
+            except (RpcRejected, RpcUnavailable):
+                torrent = None
+            if torrent is not None:
+                await show_card(callback, torrent, context)
+                return
+            text = 'Удаление отменено.'
+        else:
+            with suppress(*TELEGRAM_FAILURES):
+                await asyncio.wait_for(edit_message(message, 'Проверяю раздачу и файлы…', None), 3)
+            text = await manager.delete(identity)
+        await edit_message(message, text, keyboard(back), force=True)
 
     return dispatcher
